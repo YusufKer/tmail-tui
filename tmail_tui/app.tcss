@@ -1,0 +1,121 @@
+/* ── main screen ─────────────────────────────────────────── */
+#sidebar {
+    width: 26;
+    height: 1fr;
+    border: round $primary-darken-2;
+    border-title-color: $text-muted;
+    background: $surface;
+}
+#sidebar:focus, #messages:focus, #reader:focus {
+    border: round $accent;
+}
+
+#main {
+    width: 1fr;
+}
+
+#search {
+    margin: 0 0 0 0;
+}
+
+#messages {
+    height: 2fr;
+    border: round $primary-darken-2;
+    border-title-color: $text-muted;
+}
+
+#reader {
+    height: 3fr;
+    border: round $primary-darken-2;
+    border-title-color: $text-muted;
+    padding: 0 1;
+}
+#reader-header {
+    padding-bottom: 1;
+    border-bottom: dashed $primary-darken-2;
+    margin-bottom: 1;
+}
+
+#status {
+    height: 1;
+    background: $panel;
+    color: $text-muted;
+}
+
+/* ── compose ─────────────────────────────────────────────── */
+#compose {
+    padding: 0 1;
+}
+#compose-title {
+    text-style: bold;
+    color: $accent;
+    padding: 1 0 0 1;
+}
+#compose-fields {
+    grid-size: 2;
+    grid-columns: 9 1fr;
+    grid-rows: 1;
+    grid-gutter: 1 0;
+    height: auto;
+    margin: 1 0;
+}
+#compose-fields > Label {
+    padding: 0 1;
+    color: $text-muted;
+}
+#compose-fields > Input {
+    height: 1;
+    border: none;
+    padding: 0 1;
+    background: $boost;
+}
+#compose-fields > Input:focus {
+    background: $primary 25%;
+}
+#from {
+    color: $text;
+}
+#body {
+    height: 1fr;
+    border: round $primary-darken-2;
+}
+#body:focus {
+    border: round $accent;
+}
+#compose-bar {
+    height: 3;
+    align-vertical: middle;
+}
+#compose-bar Button {
+    margin-left: 1;
+}
+#compose-status {
+    width: 1fr;
+    content-align: right middle;
+    color: $warning;
+    padding-right: 1;
+}
+
+/* ── dialogs ─────────────────────────────────────────────── */
+PasswordScreen, DiscardScreen {
+    align: center middle;
+}
+.dialog {
+    width: 64;
+    height: auto;
+    padding: 1 2;
+    border: thick $accent;
+    background: $surface;
+}
+.dialog .hint {
+    color: $text-muted;
+    margin-bottom: 1;
+}
+.dialog .buttons {
+    height: auto;
+    margin-top: 1;
+    align-horizontal: right;
+}
+.dialog Button {
+    margin-left: 1;
+}

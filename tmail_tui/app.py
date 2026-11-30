@@ -1,0 +1,464 @@
+"""t-mail TUI: sidebar of accounts/folders, message list, reader and composer."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from pathlib import Path
+from typing import Any, Callable, List, Optional
+
+from rich.text import Text
+from textual import on, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import Screen
+from textual.widgets import DataTable, Footer, Header, Input, OptionList, Static
+from textual.widgets.option_list import Option
+
+from tmail_tui.backend import (
+    ConfigError,
+    EmailSummary,
+    FetchedEmail,
+    FetchError,
+    MailBackend,
+    NeedPassword,
+    display_folder,
+    format_addresses,
+    forward_subject,
+    reply_subject,
+)
+from tmail_tui.compose import ComposeRequest, ComposeScreen
+from tmail_tui.modals import PasswordScreen
+
+PAGE_SIZE = 50
+DRAFTS = "drafts"
+
+
+def _short_sender(sender: str) -> str:
+    name = sender.split("<", 1)[0].strip().strip('"')
+    return name or sender.strip("<>")
+
+
+class MailScreen(Screen):
+    BINDINGS = [
+        Binding("c", "compose", "Compose"),
+        Binding("r", "reply", "Reply"),
+        Binding("a", "reply_all", "Reply all"),
+        Binding("f", "forward", "Forward"),
+        Binding("slash", "search", "Search"),
+        Binding("g", "refresh", "Refresh"),
+        Binding("m", "more", "Load more"),
+        Binding("s", "save_attachments", "Save attachments", show=False),
+        Binding("tab", "cycle_focus", "Next pane", show=False),
+        Binding("q", "app.quit", "Quit"),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.folder = "INBOX"
+        self.query_text = ""
+        self.count = PAGE_SIZE
+        self.summaries: dict[str, EmailSummary] = {}
+        self.current: Optional[FetchedEmail] = None
+        self.current_folder = ""
+
+    @property
+    def backend(self) -> MailBackend:
+        return self.app.backend
+
+    # ── layout ────────────────────────────────────────────────────────────
+    def compose(self) -> ComposeResult:
+        yield Header()
+        with Horizontal():
+            yield OptionList(id="sidebar")
+            with Vertical(id="main"):
+                yield Input(placeholder="Search this folder… (Enter to search, Esc to clear)", id="search")
+                yield DataTable(id="messages", cursor_type="row", zebra_stripes=False)
+                with VerticalScroll(id="reader"):
+                    yield Static(id="reader-header")
+                    yield Static(Text("Select a message and press Enter to read it.", style="dim"), id="reader-body")
+        yield Static(id="status")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        table = self.query_one("#messages", DataTable)
+        table.add_column("", key="flag", width=1)
+        table.add_column("From", key="from", width=24)
+        table.add_column("Subject", key="subject")
+        table.add_column("Date", key="date", width=16)
+        self.query_one("#search").display = False
+        self.query_one("#sidebar").border_title = "Mail"
+        table.border_title = display_folder(self.folder)
+        self.query_one("#reader").border_title = "Message"
+        self.render_sidebar([self.folder])
+        self.boot()
+
+    def on_resize(self) -> None:
+        self.call_after_refresh(self._fit_columns)
+
+    def _fit_columns(self) -> None:
+        """Give the Subject column whatever width is left so Date stays visible."""
+        table = self.query_one("#messages", DataTable)
+        fixed = sum(c.width for k, c in table.columns.items() if k.value != "subject")
+        padding = 2 * table.cell_padding * len(table.columns)
+        subject = next(c for k, c in table.columns.items() if k.value == "subject")
+        subject.auto_width = False
+        subject.width = max(10, table.scrollable_content_region.width - fixed - padding - 1)
+        table.refresh()
+
+    # ── helpers ───────────────────────────────────────────────────────────
+    def set_status(self, text: str) -> None:
+        acct = self.backend.account
+        self.query_one("#status", Static).update(f" {acct.email}  │  {text}")
+
+    async def call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run a blocking backend call off the UI thread, prompting for a password if needed."""
+        while True:
+            try:
+                return await asyncio.to_thread(fn, *args, **kwargs)
+            except NeedPassword as need:
+                if not await self.app.ask_password(str(need)):
+                    raise FetchError("A password is required to continue.") from None
+            except FetchError as exc:
+                if "login failed" in str(exc):
+                    self.backend.forget_prompted_password()
+                raise
+
+    def render_sidebar(self, folders: List[str]) -> None:
+        sidebar = self.query_one("#sidebar", OptionList)
+        sidebar.clear_options()
+        accounts = self.backend.accounts()
+        if len(accounts) > 1:
+            sidebar.add_option(Option(Text("ACCOUNTS", style="bold dim"), disabled=True))
+            for acct in accounts:
+                marker = "● " if acct.name == self.backend.account.name else "  "
+                sidebar.add_option(Option(f"{marker}{acct.name}", id=f"acct:{acct.name}"))
+            sidebar.add_option(Option(Text(" ", style="dim"), disabled=True))
+        sidebar.add_option(Option(Text("FOLDERS", style="bold dim"), disabled=True))
+        for name in folders:
+            sidebar.add_option(Option(f"  {display_folder(name)}", id=f"folder:{name}"))
+        sidebar.add_option(Option(Text(" ", style="dim"), disabled=True))
+        sidebar.add_option(Option(Text("LOCAL", style="bold dim"), disabled=True))
+        sidebar.add_option(Option("  Drafts", id=DRAFTS))
+        target = DRAFTS if self.folder == DRAFTS else f"folder:{self.folder}"
+        try:
+            sidebar.highlighted = sidebar.get_option_index(target)
+        except Exception:
+            pass
+
+    # ── loading ───────────────────────────────────────────────────────────
+    @work(exclusive=True, group="boot")
+    async def boot(self) -> None:
+        self.sub_title = self.backend.account.email
+        self.set_status("Connecting…")
+        try:
+            await self.call(self.backend.password)
+            folders = await self.call(self.backend.folders)
+        except (FetchError, ConfigError) as exc:
+            self.set_status("Not connected")
+            self.notify(str(exc), title="Connection failed", severity="error", timeout=10)
+            return
+        self.render_sidebar(folders)
+        self.load_messages()
+
+    @work(exclusive=True, group="list")
+    async def load_messages(self) -> None:
+        table = self.query_one("#messages", DataTable)
+        table.border_title = display_folder(self.folder) + (f" — “{self.query_text}”" if self.query_text else "")
+        table.loading = True
+        self.set_status(f"Loading {display_folder(self.folder)}…")
+        try:
+            if self.folder == DRAFTS:
+                await self._load_drafts(table)
+                return
+            summaries = await self.call(self.backend.messages, self.folder, self.count, self.query_text)
+        except (FetchError, ConfigError) as exc:
+            self.set_status("Error")
+            self.notify(str(exc), title="Could not load messages", severity="error", timeout=10)
+            return
+        finally:
+            table.loading = False
+
+        cursor = table.cursor_row
+        table.clear()
+        self.summaries = {s.uid: s for s in summaries}
+        for s in summaries:
+            style = "bold" if not s.seen else ""
+            table.add_row(
+                Text("●", style="bold cyan") if not s.seen else "",
+                Text(_short_sender(s.sender), style=style, overflow="ellipsis", no_wrap=True),
+                Text(s.subject, style=style, overflow="ellipsis", no_wrap=True),
+                Text(s.date, style="dim"),
+                key=s.uid,
+            )
+        self._fit_columns()
+        if summaries:
+            table.move_cursor(row=min(cursor, len(summaries) - 1))
+        unread = sum(1 for s in summaries if not s.seen)
+        more = "  │  m: load more" if len(summaries) >= self.count else ""
+        self.set_status(f"{display_folder(self.folder)}: {len(summaries)} shown, {unread} unread{more}")
+
+    async def _load_drafts(self, table: DataTable) -> None:
+        drafts = await asyncio.to_thread(self.backend.list_drafts)
+        table.clear()
+        self.summaries = {}
+        for d in drafts:
+            table.add_row(
+                "",
+                Text("To: " + ", ".join(d.to), overflow="ellipsis", no_wrap=True),
+                Text(d.subject or "(no subject)", overflow="ellipsis", no_wrap=True),
+                Text(d.created_at.replace("T", " ")[:16], style="dim"),
+                key=d.id,
+            )
+        self.set_status(f"Drafts: {len(drafts)}  │  Enter to edit")
+
+    @work(exclusive=True, group="read")
+    async def open_message(self, uid: str) -> None:
+        reader = self.query_one("#reader", VerticalScroll)
+        reader.loading = True
+        folder = self.folder
+        try:
+            message: FetchedEmail = await self.call(self.backend.read, folder, uid)
+        except (FetchError, ConfigError) as exc:
+            self.notify(str(exc), title="Could not open message", severity="error", timeout=10)
+            return
+        finally:
+            reader.loading = False
+        self.current, self.current_folder = message, folder
+        self._render_message(message)
+        reader.scroll_home(animate=False)
+
+        # Reflect the \Seen flag the server just set.
+        summary = self.summaries.get(uid)
+        if summary and not summary.seen:
+            summary.seen = True
+            table = self.query_one("#messages", DataTable)
+            table.update_cell(uid, "flag", "")
+            table.update_cell(uid, "from", Text(_short_sender(summary.sender), overflow="ellipsis", no_wrap=True))
+            table.update_cell(uid, "subject", Text(summary.subject, overflow="ellipsis", no_wrap=True))
+
+    def _render_message(self, m: FetchedEmail) -> None:
+        header = Text()
+        header.append(m.subject + "\n", style="bold")
+        rows = [("From", m.sender), ("To", m.to), ("Cc", m.cc), ("Date", m.date)]
+        if m.attachments:
+            rows.append(("Attach", ", ".join(m.attachments) + "   (s to save)"))
+        for label, value in rows:
+            if value:
+                header.append(f"{label:<7}", style="bold cyan")
+                header.append(value + "\n")
+        header.rstrip()
+        self.query_one("#reader-header", Static).update(header)
+        self.query_one("#reader-body", Static).update(Text(m.body_text or "(no text content)"))
+
+    # ── events ────────────────────────────────────────────────────────────
+    @on(OptionList.OptionSelected, "#sidebar")
+    def sidebar_selected(self, event: OptionList.OptionSelected) -> None:
+        oid = event.option.id or ""
+        if oid.startswith("acct:"):
+            name = oid.split(":", 1)[1]
+            if name != self.backend.account.name:
+                self.backend.switch_account(name)
+                self.folder, self.query_text, self.count = "INBOX", "", PAGE_SIZE
+                self._clear_reader()
+                self.boot()
+            return
+        self.folder = DRAFTS if oid == DRAFTS else oid.split(":", 1)[1]
+        self.query_text, self.count = "", PAGE_SIZE
+        self.query_one("#messages", DataTable).focus()
+        self.load_messages()
+
+    @on(DataTable.RowSelected, "#messages")
+    def row_selected(self, event: DataTable.RowSelected) -> None:
+        key = str(event.row_key.value)
+        if self.folder == DRAFTS:
+            self._edit_draft(key)
+        else:
+            self.open_message(key)
+
+    @on(Input.Submitted, "#search")
+    def search_submitted(self, event: Input.Submitted) -> None:
+        self.query_text = event.value.strip()
+        self.count = PAGE_SIZE
+        self.query_one("#messages", DataTable).focus()
+        self.load_messages()
+
+    def on_key(self, event) -> None:
+        search = self.query_one("#search", Input)
+        if event.key == "escape" and search.has_focus:
+            event.stop()
+            search.value = ""
+            search.display = False
+            self.query_one("#messages", DataTable).focus()
+            if self.query_text:
+                self.query_text = ""
+                self.load_messages()
+
+    def _clear_reader(self) -> None:
+        self.current = None
+        self.query_one("#reader-header", Static).update("")
+        self.query_one("#reader-body", Static).update("")
+
+    # ── actions ───────────────────────────────────────────────────────────
+    def action_cycle_focus(self) -> None:
+        order = ["#sidebar", "#messages", "#reader"]
+        focused = self.focused
+        ids = [self.query_one(sel) for sel in order]
+        idx = next((i for i, w in enumerate(ids) if w is focused), -1)
+        ids[(idx + 1) % len(ids)].focus()
+
+    def action_search(self) -> None:
+        if self.folder == DRAFTS:
+            return
+        search = self.query_one("#search", Input)
+        search.display = True
+        search.value = self.query_text
+        search.focus()
+
+    def action_refresh(self) -> None:
+        self.load_messages()
+
+    def action_more(self) -> None:
+        if self.folder != DRAFTS:
+            self.count += PAGE_SIZE
+            self.load_messages()
+
+    def action_compose(self) -> None:
+        self._open_composer(ComposeRequest())
+
+    def action_reply(self) -> None:
+        self._reply(all_recipients=False)
+
+    def action_reply_all(self) -> None:
+        self._reply(all_recipients=True)
+
+    @work(exclusive=True, group="reply")
+    async def _reply(self, all_recipients: bool) -> None:
+        m = self.current
+        if m is None:
+            self.notify("Open a message first.", severity="warning")
+            return
+        headers = await self.call(self.backend.thread_headers, self.current_folder, m.uid)
+        me = {self.backend.account.email}
+        to = format_addresses(headers.reply_to or m.sender)
+        cc: List[str] = []
+        if all_recipients:
+            cc = format_addresses(f"{m.to}, {m.cc}", exclude=me | {a.split("<")[-1].strip(">") for a in to})
+        self._open_composer(
+            ComposeRequest(
+                title="Reply all" if all_recipients else "Reply",
+                to=to,
+                cc=cc,
+                subject=reply_subject(m.subject),
+                body=f"\n\nOn {m.date}, {m.sender} wrote:\n" + _quote(m.body_text),
+                in_reply_to=headers.message_id,
+                references=headers.references,
+                focus_body=True,
+            )
+        )
+
+    @work(exclusive=True, group="reply")
+    async def action_forward(self) -> None:
+        m = self.current
+        if m is None:
+            self.notify("Open a message first.", severity="warning")
+            return
+        attachments = await asyncio.to_thread(self.backend.stage_attachments, m)
+        intro = (
+            "\n\n---------- Forwarded message ----------\n"
+            f"From: {m.sender}\nDate: {m.date}\nSubject: {m.subject}\nTo: {m.to}\n"
+            + (f"Cc: {m.cc}\n" if m.cc else "")
+            + "\n"
+        )
+        self._open_composer(
+            ComposeRequest(
+                title="Forward",
+                subject=forward_subject(m.subject),
+                body=intro + m.body_text,
+                attachments=attachments,
+            )
+        )
+
+    def _edit_draft(self, draft_id: str) -> None:
+        draft = self.backend.drafts.get(draft_id)
+        if draft is None:
+            self.notify("Draft not found.", severity="error")
+            return
+        self._open_composer(
+            ComposeRequest(
+                title="Edit draft",
+                to=draft.to,
+                cc=draft.cc,
+                bcc=draft.bcc,
+                subject=draft.subject,
+                body=draft.body,
+                attachments=draft.attachments,
+                markdown=draft.content_type == "markdown",
+                signature=draft.use_signature,
+                draft_id=draft.id,
+            )
+        )
+
+    def _open_composer(self, request: ComposeRequest) -> None:
+        def after(_sent: Optional[bool]) -> None:
+            if self.folder == DRAFTS:
+                self.load_messages()
+
+        self.app.push_screen(ComposeScreen(request), after)
+
+    @work(group="save")
+    async def action_save_attachments(self) -> None:
+        m = self.current
+        if m is None or not m.attachments:
+            self.notify("This message has no attachments.", severity="warning")
+            return
+        dest = Path.home() / "Downloads"
+        saved = await asyncio.to_thread(self.backend.save_attachments, m, dest)
+        self.notify("\n".join(str(p) for p in saved), title=f"Saved {len(saved)} attachment(s)")
+
+
+def _quote(body: str) -> str:
+    return "\n".join(f"> {line}" if line else ">" for line in body.rstrip().splitlines()) + "\n"
+
+
+class TMailTUI(App):
+    CSS_PATH = "app.tcss"
+    TITLE = "t-mail"
+
+    def __init__(self, backend: MailBackend) -> None:
+        super().__init__()
+        self.backend = backend
+        self._password_lock = asyncio.Lock()
+
+    def on_mount(self) -> None:
+        self.push_screen(MailScreen())
+
+    async def ask_password(self, address: str) -> bool:
+        """Prompt once for a password (concurrent callers share the prompt). Must run in a worker."""
+        async with self._password_lock:
+            try:
+                await asyncio.to_thread(self.backend.password)
+                return True  # another caller already supplied it
+            except NeedPassword:
+                pass
+            secret = await self.push_screen_wait(PasswordScreen(address))
+            if not secret:
+                return False
+            self.backend.set_password(secret)
+            return True
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="tmail-tui", description="Terminal UI for t-mail.")
+    parser.add_argument("-A", "--account", help="t-mail account name (defaults to t-mail's default)")
+    args = parser.parse_args()
+    try:
+        backend = MailBackend(args.account)
+    except ConfigError as exc:
+        raise SystemExit(f"tmail-tui: {exc}\nRun `tmail init` to configure an account first.")
+    TMailTUI(backend).run()
+
+
+if __name__ == "__main__":
+    main()

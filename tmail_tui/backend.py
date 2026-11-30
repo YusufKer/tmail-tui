@@ -1,0 +1,272 @@
+"""Thin, blocking wrapper around the t-mail library.
+
+Every method here does network or disk I/O and is meant to be called from a
+worker thread (see ``asyncio.to_thread`` in the UI). Nothing in this module
+touches Textual.
+"""
+
+from __future__ import annotations
+
+import email
+import re
+import tempfile
+from dataclasses import dataclass, field
+from email import policy
+from email.utils import getaddresses
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from tmail.config import AccountConfig, ConfigError, ConfigStore, resolve_password
+from tmail.contacts import ContactStore
+from tmail.drafts import Draft, DraftStore
+from tmail.fetcher import EmailSummary, FetchedEmail, FetchError, fetch_emails, list_folders, read_email
+from tmail.history import HistoryStore
+from tmail.mailer import MailError, build_message, send_email
+
+# Folders that exist only as containers and cannot be selected.
+_NOSELECT_FOLDERS = {"[Gmail]", "[Google Mail]"}
+_REPLY_PREFIX = re.compile(r"^\s*(re|aw|sv)\s*:", re.IGNORECASE)
+_FWD_PREFIX = re.compile(r"^\s*(fwd?|wg)\s*:", re.IGNORECASE)
+
+
+class NeedPassword(Exception):
+    """Raised when no stored credential exists and the user must be asked."""
+
+
+@dataclass
+class ThreadHeaders:
+    message_id: str = ""
+    references: str = ""
+    reply_to: str = ""
+
+
+@dataclass
+class Outgoing:
+    to: List[str]
+    subject: str
+    body: str
+    cc: List[str] = field(default_factory=list)
+    bcc: List[str] = field(default_factory=list)
+    attachments: List[str] = field(default_factory=list)
+    markdown: bool = False
+    signature: bool = True
+    in_reply_to: str = ""
+    references: str = ""
+
+
+def split_list(value: str) -> List[str]:
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
+def format_addresses(header: str, exclude: Optional[set] = None) -> List[str]:
+    """Turn a raw address header into entries t-mail's recipient parser accepts."""
+    exclude = {e.lower() for e in (exclude or set())}
+    out: List[str] = []
+    seen = set()
+    for name, addr in getaddresses([header]):
+        if not addr or addr.lower() in exclude or addr.lower() in seen:
+            continue
+        seen.add(addr.lower())
+        # t-mail splits recipients on commas, so names containing them are dropped.
+        clean_name = name.replace('"', "").strip()
+        out.append(f"{clean_name} <{addr}>" if clean_name and "," not in clean_name else addr)
+    return out
+
+
+def reply_subject(subject: str) -> str:
+    return subject if _REPLY_PREFIX.match(subject) else f"Re: {subject}"
+
+
+def forward_subject(subject: str) -> str:
+    return subject if _FWD_PREFIX.match(subject) else f"Fwd: {subject}"
+
+
+def display_folder(name: str) -> str:
+    for prefix in ("[Gmail]/", "[Google Mail]/"):
+        if name.startswith(prefix):
+            return name[len(prefix):]
+    return "Inbox" if name.upper() == "INBOX" else name
+
+
+class MailBackend:
+    def __init__(self, account_name: Optional[str] = None) -> None:
+        self.store = ConfigStore()
+        self.contacts = ContactStore(self.store.config_dir)
+        self.drafts = DraftStore(self.store.config_dir)
+        self.history = HistoryStore(self.store.config_dir)
+        self.account: AccountConfig = self.store.get_account(account_name)
+        self._passwords: Dict[str, str] = {}
+        self._prompted: set = set()
+
+    # ── accounts & credentials ────────────────────────────────────────────
+    def accounts(self) -> List[AccountConfig]:
+        return self.store.list_accounts()
+
+    def switch_account(self, name: str) -> None:
+        self.account = self.store.get_account(name)
+
+    def password(self) -> str:
+        name = self.account.name
+        if name not in self._passwords:
+            try:
+                self._passwords[name] = resolve_password(self.account, allow_prompt=False)
+            except ConfigError as exc:
+                if "No password available" in str(exc):
+                    raise NeedPassword(self.account.email) from exc
+                raise
+        return self._passwords[name]
+
+    def set_password(self, secret: str) -> None:
+        self._passwords[self.account.name] = secret
+        self._prompted.add(self.account.name)
+
+    def forget_prompted_password(self) -> None:
+        """Drop a typed-in password after an auth failure so the user is asked again."""
+        if self.account.name in self._prompted:
+            self._passwords.pop(self.account.name, None)
+            self._prompted.discard(self.account.name)
+
+    def signature(self) -> str:
+        return self.store.get_signature(self.account.name)
+
+    # ── reading ───────────────────────────────────────────────────────────
+    def folders(self) -> List[str]:
+        names = list_folders(self.account, password=self.password(), allow_prompt=False)
+        names = [n for n in names if n not in _NOSELECT_FOLDERS]
+        inbox = [n for n in names if n.upper() == "INBOX"] or ["INBOX"]
+        return inbox + [n for n in names if n.upper() != "INBOX"]
+
+    def messages(self, folder: str, count: int, query: str = "") -> List[EmailSummary]:
+        return fetch_emails(
+            self.account,
+            count=count,
+            folder=folder,
+            search_query=query,
+            password=self.password(),
+            allow_prompt=False,
+        )
+
+    def read(self, folder: str, uid: str) -> FetchedEmail:
+        return read_email(
+            self.account, uid, folder=folder, mark_read=True, password=self.password(), allow_prompt=False
+        )
+
+    def thread_headers(self, folder: str, uid: str) -> ThreadHeaders:
+        """Fetch Message-ID/References/Reply-To, which t-mail's reader doesn't expose."""
+        # Uses t-mail internals; threading is best-effort, so any failure is non-fatal.
+        from tmail.fetcher import _open_imap, _quote_mailbox, _safe_logout
+
+        try:
+            client = _open_imap(self.account, password=self.password(), allow_prompt=False)
+        except Exception:
+            return ThreadHeaders()
+        try:
+            client.select(_quote_mailbox(folder), readonly=True)
+            status, data = client.uid(
+                "fetch", uid, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID REFERENCES REPLY-TO)])"
+            )
+            for item in data or []:
+                if isinstance(item, tuple) and len(item) >= 2:
+                    msg = email.message_from_bytes(item[1], policy=policy.default)
+                    return ThreadHeaders(
+                        message_id=str(msg.get("Message-ID", "") or "").strip(),
+                        references=" ".join(str(msg.get("References", "") or "").split()),
+                        reply_to=str(msg.get("Reply-To", "") or "").strip(),
+                    )
+        except Exception:
+            pass
+        finally:
+            _safe_logout(client)
+        return ThreadHeaders()
+
+    def stage_attachments(self, message: FetchedEmail) -> List[str]:
+        """Write a message's attachments to a temp dir so they can be forwarded."""
+        if not message.attachments:
+            return []
+        target = Path(tempfile.mkdtemp(prefix="tmail-tui-fwd-"))
+        return [str(p) for p in message.save_attachments(target)]
+
+    def save_attachments(self, message: FetchedEmail, dest: Path) -> List[Path]:
+        return message.save_attachments(dest)
+
+    # ── sending & drafts ──────────────────────────────────────────────────
+    def send(self, out: Outgoing) -> List[str]:
+        to = self.contacts.resolve_recipients(out.to)
+        cc = self.contacts.resolve_recipients(out.cc)
+        bcc = self.contacts.resolve_recipients(out.bcc)
+        if not to:
+            raise MailError("Add at least one recipient in To.")
+        msg, _ = build_message(
+            from_addr=self.account.formatted_from(),
+            to=to,
+            cc=cc,
+            subject=out.subject,
+            body=out.body,
+            content_type="markdown" if out.markdown else "plain",
+            signature=self.signature() if out.signature else "",
+            attachments=out.attachments,
+        )
+        if out.in_reply_to:
+            msg["In-Reply-To"] = out.in_reply_to
+            msg["References"] = f"{out.references} {out.in_reply_to}".strip()
+
+        history = dict(
+            account=self.account.name,
+            from_addr=self.account.email,
+            to=to,
+            cc=cc,
+            bcc_count=len(bcc),
+            subject=out.subject,
+            attachments=list(out.attachments),
+        )
+        try:
+            send_email(
+                account=self.account,
+                message=msg,
+                envelope_recipients=[*to, *cc, *bcc],
+                password=self.password(),
+                allow_prompt=False,
+            )
+        except (MailError, ConfigError) as exc:
+            self.history.append(**history, status="failed", error=str(exc))
+            raise
+        self.history.append(**history, status="sent")
+        return to
+
+    def list_drafts(self) -> List[Draft]:
+        return [d for d in self.drafts.list_all() if d.account in ("", self.account.name)]
+
+    def save_draft(self, out: Outgoing, draft_id: Optional[str] = None) -> Draft:
+        return self.drafts.save(
+            to=out.to,
+            cc=out.cc,
+            bcc=out.bcc,
+            subject=out.subject,
+            body=out.body,
+            attachments=out.attachments,
+            account=self.account.name,
+            content_type="markdown" if out.markdown else "plain",
+            use_signature=out.signature,
+            draft_id=draft_id,
+        )
+
+    def delete_draft(self, draft_id: str) -> None:
+        self.drafts.remove(draft_id)
+
+
+__all__ = [
+    "ConfigError",
+    "EmailSummary",
+    "FetchError",
+    "FetchedEmail",
+    "MailBackend",
+    "MailError",
+    "NeedPassword",
+    "Outgoing",
+    "ThreadHeaders",
+    "display_folder",
+    "forward_subject",
+    "format_addresses",
+    "reply_subject",
+    "split_list",
+]

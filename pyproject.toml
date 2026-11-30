@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tmail-tui"
+version = "0.1.0"
+description = "Terminal UI for the t-mail email client: sidebar, reader, reply and compose."
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "YusufKer"}]
+keywords = ["email", "tui", "terminal", "textual", "imap", "smtp"]
+dependencies = [
+    "textual>=1.0",
+    "t-mail @ git+https://github.com/DustinS2S/t-mail.git",
+]
+
+[project.urls]
+Homepage = "https://github.com/YusufKer/tmail-tui"
+Issues = "https://github.com/YusufKer/tmail-tui/issues"
+
+[project.scripts]
+tmail-tui = "tmail_tui.app:main"
+
+[tool.setuptools]
+packages = ["tmail_tui"]
+
+[tool.setuptools.package-data]
+tmail_tui = ["*.tcss"]
