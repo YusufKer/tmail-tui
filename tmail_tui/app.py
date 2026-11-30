@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import date
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, List, Optional
 
@@ -30,9 +32,34 @@ from tmail_tui.backend import (
 )
 from tmail_tui.compose import ComposeRequest, ComposeScreen
 from tmail_tui.modals import ConfirmScreen, PasswordScreen
+from tmail_tui.settings import Settings, SettingsScreen
 
 PAGE_SIZE = 50
 DRAFTS = "drafts"
+
+
+@dataclass
+class Row:
+    """One line in the message list: an email summary or a local draft."""
+
+    key: str
+    who: str
+    subject: str
+    date: str
+    unread: bool = False
+
+
+class MessageTable(DataTable):
+    """DataTable that re-fits its columns whenever its own size changes (e.g. on layout switch)."""
+
+    def on_resize(self) -> None:
+        if isinstance(self.screen, MailScreen):
+            self.screen._fit_columns()
+
+
+def _short_date(value: str) -> str:
+    """Drop the year from this year's dates ("2026-11-30 10:00" -> "11-30 10:00")."""
+    return value[5:] if value.startswith(f"{date.today().year}-") else value
 
 
 def _short_sender(sender: str) -> str:
@@ -52,6 +79,7 @@ class MailScreen(Screen):
         Binding("s", "save_attachments", "Save attachments", show=False),
         Binding("d", "delete_account", "Delete account"),
         Binding("tab", "cycle_focus", "Next pane", show=False),
+        Binding("comma", "app.settings", "Settings"),
         Binding("q", "app.quit", "Quit"),
     ]
 
@@ -61,6 +89,7 @@ class MailScreen(Screen):
         self.query_text = ""
         self.count = PAGE_SIZE
         self.summaries: dict[str, EmailSummary] = {}
+        self.rows: List[Row] = []
         self.current: Optional[FetchedEmail] = None
         self.current_folder = ""
         self.folders: List[str] = ["INBOX"]
@@ -74,9 +103,10 @@ class MailScreen(Screen):
         yield Header()
         with Horizontal():
             yield OptionList(id="sidebar")
-            with Vertical(id="main"):
-                yield Input(placeholder="Search this folder… (Enter to search, Esc to clear)", id="search")
-                yield DataTable(id="messages", cursor_type="row", zebra_stripes=False)
+            with Vertical(id="panes"):
+                with Vertical(id="list-col"):
+                    yield Input(placeholder="Search this folder… (Enter to search, Esc to clear)", id="search")
+                    yield MessageTable(id="messages", cursor_type="row", zebra_stripes=False)
                 with VerticalScroll(id="reader"):
                     yield Static(id="reader-header")
                     yield Static(Text("Select a message and press Enter to read it.", style="dim"), id="reader-body")
@@ -85,10 +115,7 @@ class MailScreen(Screen):
 
     def on_mount(self) -> None:
         table = self.query_one("#messages", DataTable)
-        table.add_column("", key="flag", width=1)
-        table.add_column("From", key="from", width=24)
-        table.add_column("Subject", key="subject")
-        table.add_column("Date", key="date", width=16)
+        self.apply_layout(self.app.settings.layout)
         self.query_one("#search").display = False
         self.query_one("#sidebar").border_title = "Mail"
         table.border_title = display_folder(self.folder)
@@ -99,15 +126,72 @@ class MailScreen(Screen):
     def on_resize(self) -> None:
         self.call_after_refresh(self._fit_columns)
 
-    def _fit_columns(self) -> None:
-        """Give the Subject column whatever width is left so Date stays visible."""
+    @property
+    def side_by_side(self) -> bool:
+        return self.has_class("side-by-side")
+
+    def apply_layout(self, layout: str) -> None:
+        """Switch between the list above the reader and the list beside it."""
+        self.set_class(layout == "side-by-side", "side-by-side")
         table = self.query_one("#messages", DataTable)
-        fixed = sum(c.width for k, c in table.columns.items() if k.value != "subject")
+        table.clear(columns=True)
+        table.add_column("", key="flag", width=1)
+        if self.side_by_side:
+            # The list is narrow here, so each message gets two lines instead of three columns.
+            table.add_column("Message", key="message")
+            table.show_header = False
+        else:
+            table.add_column("From", key="from", width=24)
+            table.add_column("Subject", key="subject")
+            table.add_column("Date", key="date", width=16)
+            table.show_header = True
+        self._render_rows()
+        self.call_after_refresh(self._fit_columns)
+
+    def _fit_columns(self) -> None:
+        """Give the stretchy column (Subject, or Message when side by side) whatever width is left."""
+        table = self.query_one("#messages", DataTable)
+        stretch_key = "message" if self.side_by_side else "subject"
+        fixed = sum(c.width for k, c in table.columns.items() if k.value != stretch_key)
         padding = 2 * table.cell_padding * len(table.columns)
-        subject = next(c for k, c in table.columns.items() if k.value == "subject")
-        subject.auto_width = False
-        subject.width = max(10, table.scrollable_content_region.width - fixed - padding - 1)
+        stretch = next(c for k, c in table.columns.items() if k.value == stretch_key)
+        stretch.auto_width = False
+        stretch.width = max(10, table.scrollable_content_region.width - fixed - padding - 1)
         table.refresh()
+
+    def _cells(self, row: Row) -> list:
+        style = "bold" if row.unread else ""
+        flag = Text("●", style="bold cyan") if row.unread else ""
+        if self.side_by_side:
+            text = Text(no_wrap=True, overflow="ellipsis")
+            text.append(_short_date(row.date), style="dim")
+            text.append("  ")
+            text.append(row.who, style=style)
+            text.append("\n")
+            text.append(row.subject, style=style)
+            return [flag, text]
+        return [
+            flag,
+            Text(row.who, style=style, overflow="ellipsis", no_wrap=True),
+            Text(row.subject, style=style, overflow="ellipsis", no_wrap=True),
+            Text(row.date, style="dim"),
+        ]
+
+    def _render_rows(self) -> None:
+        table = self.query_one("#messages", DataTable)
+        cursor = table.cursor_row
+        table.clear()
+        height = 2 if self.side_by_side else 1
+        for row in self.rows:
+            table.add_row(*self._cells(row), key=row.key, height=height)
+        self._fit_columns()
+        if self.rows:
+            table.move_cursor(row=min(max(cursor, 0), len(self.rows) - 1))
+
+    def _refresh_row(self, row: Row) -> None:
+        table = self.query_one("#messages", DataTable)
+        for column_key, cell in zip(list(table.columns), self._cells(row)):
+            table.update_cell(row.key, column_key, cell)
 
     # ── helpers ───────────────────────────────────────────────────────────
     def set_status(self, text: str) -> None:
@@ -183,37 +267,21 @@ class MailScreen(Screen):
         finally:
             table.loading = False
 
-        cursor = table.cursor_row
-        table.clear()
         self.summaries = {s.uid: s for s in summaries}
-        for s in summaries:
-            style = "bold" if not s.seen else ""
-            table.add_row(
-                Text("●", style="bold cyan") if not s.seen else "",
-                Text(_short_sender(s.sender), style=style, overflow="ellipsis", no_wrap=True),
-                Text(s.subject, style=style, overflow="ellipsis", no_wrap=True),
-                Text(s.date, style="dim"),
-                key=s.uid,
-            )
-        self._fit_columns()
-        if summaries:
-            table.move_cursor(row=min(cursor, len(summaries) - 1))
+        self.rows = [Row(s.uid, _short_sender(s.sender), s.subject, s.date, unread=not s.seen) for s in summaries]
+        self._render_rows()
         unread = sum(1 for s in summaries if not s.seen)
         more = "  │  m: load more" if len(summaries) >= self.count else ""
         self.set_status(f"{display_folder(self.folder)}: {len(summaries)} shown, {unread} unread{more}")
 
     async def _load_drafts(self, table: DataTable) -> None:
         drafts = await asyncio.to_thread(self.backend.list_drafts)
-        table.clear()
         self.summaries = {}
-        for d in drafts:
-            table.add_row(
-                "",
-                Text("To: " + ", ".join(d.to), overflow="ellipsis", no_wrap=True),
-                Text(d.subject or "(no subject)", overflow="ellipsis", no_wrap=True),
-                Text(d.created_at.replace("T", " ")[:16], style="dim"),
-                key=d.id,
-            )
+        self.rows = [
+            Row(d.id, "To: " + ", ".join(d.to), d.subject or "(no subject)", d.created_at.replace("T", " ")[:16])
+            for d in drafts
+        ]
+        self._render_rows()
         self.set_status(f"Drafts: {len(drafts)}  │  Enter to edit")
 
     @work(exclusive=True, group="read")
@@ -236,10 +304,10 @@ class MailScreen(Screen):
         summary = self.summaries.get(uid)
         if summary and not summary.seen:
             summary.seen = True
-            table = self.query_one("#messages", DataTable)
-            table.update_cell(uid, "flag", "")
-            table.update_cell(uid, "from", Text(_short_sender(summary.sender), overflow="ellipsis", no_wrap=True))
-            table.update_cell(uid, "subject", Text(summary.subject, overflow="ellipsis", no_wrap=True))
+            row = next((r for r in self.rows if r.key == uid), None)
+            if row is not None and uid in self.summaries:
+                row.unread = False
+                self._refresh_row(row)
 
     def _render_message(self, m: FetchedEmail) -> None:
         header = Text()
@@ -494,10 +562,28 @@ class TMailTUI(App):
     def __init__(self, backend: MailBackend) -> None:
         super().__init__()
         self.backend = backend
+        self.settings = Settings.load()
         self._password_lock = asyncio.Lock()
 
     def on_mount(self) -> None:
         self.push_screen(MailScreen())
+
+    def action_settings(self) -> None:
+        if not isinstance(self.screen, SettingsScreen):
+            self.push_screen(SettingsScreen())
+
+    def update_settings(self, **changes: Any) -> None:
+        """Apply setting changes live and save them."""
+        for name, value in changes.items():
+            setattr(self.settings, name, value)
+        try:
+            self.settings.save()
+        except OSError as exc:
+            self.notify(f"Could not save settings: {exc}", severity="error")
+        if "layout" in changes:
+            for screen in self.screen_stack:
+                if isinstance(screen, MailScreen):
+                    screen.apply_layout(self.settings.layout)
 
     async def ask_password(self, need: NeedPassword) -> bool:
         """Ask for the account password or vault passphrase; False if the user cancels.

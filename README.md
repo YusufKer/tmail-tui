@@ -64,10 +64,19 @@ tmail-tui never writes passwords to disk. Attachments staged for forwarding go t
 | `g` / `m` | refresh / load 50 more | | |
 | `s` | save attachments to `~/Downloads` | | |
 | `d` | delete the highlighted account (sidebar) | | |
+| `,` | settings | | |
 | `q` | quit | | |
 
 Recipient fields accept t-mail contact aliases, comma-separated. Opening a message marks it read.
 Replies set `In-Reply-To`/`References` so they thread properly.
+
+## Settings
+
+Press `,` to open Settings. Changes apply immediately and are saved to
+`~/.config/tmail-tui/settings.json`.
+
+- **Layout:** *Stacked* (message below the list) or *Side by side* (message next to the list,
+  with a compact two-line list).
 
 ## Development
 

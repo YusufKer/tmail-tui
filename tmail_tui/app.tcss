@@ -10,25 +10,36 @@
     border: round $accent;
 }
 
-#main {
+#panes {
     width: 1fr;
 }
-
-#search {
-    margin: 0 0 0 0;
-}
-
-#messages {
+#list-col {
     height: 2fr;
-    border: round $primary-darken-2;
-    border-title-color: $text-muted;
 }
-
 #reader {
     height: 3fr;
     border: round $primary-darken-2;
     border-title-color: $text-muted;
     padding: 0 1;
+}
+
+/* Side-by-side layout: list on the left, message on the right. */
+MailScreen.side-by-side #panes {
+    layout: horizontal;
+}
+MailScreen.side-by-side #list-col {
+    height: 1fr;
+    width: 2fr;
+}
+MailScreen.side-by-side #reader {
+    height: 1fr;
+    width: 3fr;
+}
+
+#messages {
+    height: 1fr;
+    border: round $primary-darken-2;
+    border-title-color: $text-muted;
 }
 #reader-header {
     padding-bottom: 1;
@@ -97,7 +108,7 @@
 }
 
 /* ── dialogs ─────────────────────────────────────────────── */
-PasswordScreen, DiscardScreen, ConfirmScreen {
+PasswordScreen, DiscardScreen, ConfirmScreen, SettingsScreen {
     align: center middle;
 }
 .dialog {
@@ -116,6 +127,12 @@ PasswordScreen, DiscardScreen, ConfirmScreen {
 .dialog .title {
     text-style: bold;
     margin-bottom: 1;
+}
+.dialog .section {
+    color: $text-muted;
+}
+.dialog RadioSet {
+    width: 100%;
 }
 .dialog .hint {
     color: $text-muted;
