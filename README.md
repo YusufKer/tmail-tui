@@ -56,8 +56,9 @@ tmail-tui never writes passwords to disk. Attachments staged for forwarding go t
 |---|---|---|---|
 | `Enter` | open message / folder / draft | `Ctrl+S` | send |
 | `Tab` | next pane | `Ctrl+D` | save draft |
-| `c` | compose | `Esc` | close (asks before discarding) |
-| `r` / `a` | reply / reply all | | |
+| `c` | compose | `Ctrl+O` | browse for a file to attach |
+| `r` / `a` | reply / reply all | `Tab` / `→` | in Attach: complete the path |
+| | | `Esc` | close (asks before discarding) |
 | `f` | forward (includes attachments) | | |
 | `/` | search folder (`Esc` clears) | | |
 | `g` / `m` | refresh / load 50 more | | |

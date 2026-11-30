@@ -122,3 +122,24 @@ PasswordScreen, DiscardScreen {
 .dialog Button {
     margin-left: 1;
 }
+
+/* ── file picker ─────────────────────────────────────────── */
+FilePickerScreen {
+    align: center middle;
+}
+.picker {
+    width: 80%;
+    max-width: 100;
+    height: 80%;
+}
+.picker .title {
+    text-style: bold;
+}
+.picker .hint {
+    margin-bottom: 0;
+}
+#picker-tree {
+    height: 1fr;
+    margin: 1 0;
+    border: round $primary-darken-2;
+}

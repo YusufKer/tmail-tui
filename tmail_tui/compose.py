@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import List, Optional
 
 from textual import work
@@ -13,6 +15,7 @@ from textual.containers import Grid, Horizontal, Vertical
 from textual.screen import Screen
 from textual.widgets import Button, Checkbox, Footer, Input, Label, TextArea
 
+from tmail_tui.attachments import AttachInput, FilePickerScreen, last_segment
 from tmail_tui.backend import ConfigError, MailError, NeedPassword, Outgoing, split_list
 from tmail_tui.modals import DiscardScreen
 
@@ -40,6 +43,7 @@ class ComposeScreen(Screen[bool]):
     BINDINGS = [
         Binding("ctrl+s", "send", "Send", priority=True),
         Binding("ctrl+d", "save_draft", "Save draft", priority=True),
+        Binding("ctrl+o", "pick_file", "Attach file", priority=True),
         Binding("escape", "close", "Close"),
     ]
 
@@ -66,11 +70,14 @@ class ComposeScreen(Screen[bool]):
                 yield Label("Subject")
                 yield Input(req.subject, id="subject")
                 yield Label("Attach")
-                yield Input(", ".join(req.attachments), placeholder="~/path/file.pdf, …", id="attach")
+                yield AttachInput(
+                    ", ".join(req.attachments), placeholder="~/path/file.pdf, …  (Tab completes, Ctrl+O browses)", id="attach"
+                )
             yield TextArea(req.body, id="body", soft_wrap=True, show_line_numbers=False)
             with Horizontal(id="compose-bar"):
                 yield Checkbox("Markdown", req.markdown, id="markdown")
                 yield Checkbox("Signature", req.signature, id="signature", disabled=not backend.signature())
+                yield Button("Attach… ^O", id="pick")
                 yield Label("", id="compose-status")
                 yield Button("Send", variant="primary", id="send")
                 yield Button("Save draft", id="draft")
@@ -105,7 +112,7 @@ class ComposeScreen(Screen[bool]):
         self.query_one("#compose-status", Label).update(text)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        actions = {"send": self.action_send, "draft": self.action_save_draft, "discard": self.action_close}
+        actions = {"pick": self.action_pick_file, "send": self.action_send, "draft": self.action_save_draft, "discard": self.action_close}
         actions[event.button.id]()
 
     def action_send(self) -> None:
@@ -140,6 +147,18 @@ class ComposeScreen(Screen[bool]):
             await asyncio.to_thread(self.app.backend.delete_draft, self.request.draft_id)
         self.app.notify(f"Sent to {', '.join(recipients)}", title="Sent")
         self.dismiss(True)
+
+    @work(group="pick")
+    async def action_pick_file(self) -> None:
+        field = self.query_one("#attach", AttachInput)
+        _, partial = last_segment(field.value)
+        start = Path(os.path.expanduser(partial)) if partial else None
+        if start is not None and not start.is_dir():
+            start = start.parent
+        chosen = await self.app.push_screen_wait(FilePickerScreen(start))
+        if chosen is not None:
+            field.add_path(chosen)
+        field.focus()
 
     def action_save_draft(self) -> None:
         try:
