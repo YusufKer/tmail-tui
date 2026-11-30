@@ -97,7 +97,7 @@
 }
 
 /* ── dialogs ─────────────────────────────────────────────── */
-PasswordScreen, DiscardScreen {
+PasswordScreen, DiscardScreen, ConfirmScreen {
     align: center middle;
 }
 .dialog {
@@ -109,6 +109,13 @@ PasswordScreen, DiscardScreen {
 }
 .dialog .error {
     color: $error;
+}
+.dialog Label {
+    width: 100%;
+}
+.dialog .title {
+    text-style: bold;
+    margin-bottom: 1;
 }
 .dialog .hint {
     color: $text-muted;

@@ -54,6 +54,35 @@ class PasswordScreen(ModalScreen[Optional[str]]):
         self.dismiss(None)
 
 
+class ConfirmScreen(ModalScreen[bool]):
+    """A yes/no question. Cancel has focus so Enter alone never confirms."""
+
+    BINDINGS = [Binding("escape,n", "choose(False)", "Cancel"), Binding("y", "choose(True)", "Confirm")]
+
+    def __init__(self, title: str, message: str, confirm_label: str) -> None:
+        super().__init__()
+        self.title_text = title
+        self.message = message
+        self.confirm_label = confirm_label
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Label(self.title_text, classes="title")
+            yield Label(self.message, classes="hint")
+            with Horizontal(classes="buttons"):
+                yield Button(f"{self.confirm_label} (y)", variant="error", id="yes")
+                yield Button("Cancel (n)", id="no")
+
+    def on_mount(self) -> None:
+        self.query_one("#no", Button).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id == "yes")
+
+    def action_choose(self, confirmed: bool) -> None:
+        self.dismiss(confirmed)
+
+
 class DiscardScreen(ModalScreen[str]):
     """Returns "discard", "draft" or "keep"."""
 

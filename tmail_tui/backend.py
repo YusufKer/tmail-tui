@@ -117,6 +117,24 @@ class MailBackend:
     def switch_account(self, name: str) -> None:
         self.account = self.store.get_account(name)
 
+    def remove_account(self, name: str) -> bool:
+        """Delete an account from t-mail's config along with its saved password
+        (Keychain/DPAPI/Secret Service, vault and legacy .env). Mail on the server is untouched.
+
+        Returns False if it was the last account. Otherwise switches to t-mail's
+        new default when the current account was the one removed.
+        """
+        if not self.store.remove_account(name):
+            raise ConfigError(f"Account '{name}' not found.")
+        self._passwords.pop(name, None)
+        self._prompted.discard(name)
+        if name != self.account.name:
+            return True
+        if not self.store.list_accounts():
+            return False
+        self.account = self.store.get_account(None)
+        return True
+
     def password(self, vault_passphrase: Optional[str] = None) -> str:
         """Resolve the account password via t-mail (env, OS keyring, vault, password_cmd, .env).
 

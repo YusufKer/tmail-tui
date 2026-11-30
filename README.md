@@ -63,6 +63,7 @@ tmail-tui never writes passwords to disk. Attachments staged for forwarding go t
 | `/` | search folder (`Esc` clears) | | |
 | `g` / `m` | refresh / load 50 more | | |
 | `s` | save attachments to `~/Downloads` | | |
+| `d` | delete the highlighted account (sidebar) | | |
 | `q` | quit | | |
 
 Recipient fields accept t-mail contact aliases, comma-separated. Opening a message marks it read.

@@ -29,7 +29,7 @@ from tmail_tui.backend import (
     reply_subject,
 )
 from tmail_tui.compose import ComposeRequest, ComposeScreen
-from tmail_tui.modals import PasswordScreen
+from tmail_tui.modals import ConfirmScreen, PasswordScreen
 
 PAGE_SIZE = 50
 DRAFTS = "drafts"
@@ -50,6 +50,7 @@ class MailScreen(Screen):
         Binding("g", "refresh", "Refresh"),
         Binding("m", "more", "Load more"),
         Binding("s", "save_attachments", "Save attachments", show=False),
+        Binding("d", "delete_account", "Delete account"),
         Binding("tab", "cycle_focus", "Next pane", show=False),
         Binding("q", "app.quit", "Quit"),
     ]
@@ -62,6 +63,7 @@ class MailScreen(Screen):
         self.summaries: dict[str, EmailSummary] = {}
         self.current: Optional[FetchedEmail] = None
         self.current_folder = ""
+        self.folders: List[str] = ["INBOX"]
 
     @property
     def backend(self) -> MailBackend:
@@ -128,8 +130,9 @@ class MailScreen(Screen):
     def render_sidebar(self, folders: List[str]) -> None:
         sidebar = self.query_one("#sidebar", OptionList)
         sidebar.clear_options()
+        self.folders = folders
         accounts = self.backend.accounts()
-        if len(accounts) > 1:
+        if accounts:
             sidebar.add_option(Option(Text("ACCOUNTS", style="bold dim"), disabled=True))
             for acct in accounts:
                 marker = "● " if acct.name == self.backend.account.name else "  "
@@ -253,6 +256,65 @@ class MailScreen(Screen):
         self.query_one("#reader-body", Static).update(Text(m.body_text or "(no text content)"))
 
     # ── events ────────────────────────────────────────────────────────────
+    def _highlighted_account(self) -> Optional[str]:
+        sidebar = self.query_one("#sidebar", OptionList)
+        if not sidebar.has_focus or sidebar.highlighted is None:
+            return None
+        oid = sidebar.get_option_at_index(sidebar.highlighted).id or ""
+        return oid.split(":", 1)[1] if oid.startswith("acct:") else None
+
+    def check_action(self, action: str, parameters: tuple) -> Optional[bool]:
+        # Only offer "Delete account" (and show it in the footer) while an account is highlighted.
+        if action == "delete_account":
+            return self._highlighted_account() is not None
+        return True
+
+    @on(OptionList.OptionHighlighted, "#sidebar")
+    def sidebar_highlighted(self) -> None:
+        self.refresh_bindings()
+
+    def on_descendant_focus(self) -> None:
+        self.refresh_bindings()
+
+    def on_descendant_blur(self) -> None:
+        self.refresh_bindings()
+
+    @work(exclusive=True, group="accounts")
+    async def action_delete_account(self) -> None:
+        name = self._highlighted_account()
+        if name is None:
+            return
+        acct = next((a for a in self.backend.accounts() if a.name == name), None)
+        email = f" ({acct.email})" if acct else ""
+        confirmed = await self.app.push_screen_wait(
+            ConfirmScreen(
+                "Delete account?",
+                f"Removes “{name}”{email} from t-mail and deletes its saved password "
+                "from your keychain/vault. Mail on the server is not affected. This can't be undone.",
+                "Delete",
+            )
+        )
+        if not confirmed:
+            return
+        current = self.backend.account.name
+        try:
+            remaining = await asyncio.to_thread(self.backend.remove_account, name)
+        except (ConfigError, OSError) as exc:
+            self.notify(str(exc), title="Could not delete account", severity="error", timeout=10)
+            return
+        if not remaining:
+            self.app.exit(message="Deleted the last t-mail account. Run `tmail init` to add one.")
+            return
+        self.notify(f"Deleted account “{name}”.", title="Accounts")
+        if name == current:
+            self.folder, self.query_text, self.count = "INBOX", "", PAGE_SIZE
+            self._clear_reader()
+            self.query_one("#messages", DataTable).clear()
+            self.render_sidebar(["INBOX"])
+            self.boot()
+        else:
+            self.render_sidebar(self.folders)
+
     @on(OptionList.OptionSelected, "#sidebar")
     def sidebar_selected(self, event: OptionList.OptionSelected) -> None:
         oid = event.option.id or ""
