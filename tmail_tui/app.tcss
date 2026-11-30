@@ -130,6 +130,7 @@ PasswordScreen, DiscardScreen, ConfirmScreen, SettingsScreen {
 }
 .dialog .section {
     color: $text-muted;
+    margin-top: 1;
 }
 .dialog RadioSet {
     width: 100%;
@@ -166,4 +167,9 @@ FilePickerScreen {
     height: 1fr;
     margin: 1 0;
     border: round $primary-darken-2;
+}
+
+/* ── settings ────────────────────────────────────────────── */
+SettingsScreen .dialog {
+    width: 76;
 }

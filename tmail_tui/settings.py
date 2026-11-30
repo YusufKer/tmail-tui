@@ -13,6 +13,8 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Label, RadioButton, RadioSet
 
+from tmail_tui.icons import ICON_STYLES
+
 LAYOUTS = {
     "stacked": "Stacked — message below the list",
     "side-by-side": "Side by side — message next to the list",
@@ -31,6 +33,7 @@ def settings_path() -> Path:
 @dataclass
 class Settings:
     layout: str = "stacked"
+    icons: str = "unicode"
 
     @classmethod
     def load(cls) -> "Settings":
@@ -42,6 +45,8 @@ class Settings:
         settings = cls(**{k: v for k, v in data.items() if k in known} if isinstance(data, dict) else {})
         if settings.layout not in LAYOUTS:
             settings.layout = cls.layout
+        if settings.icons not in ICON_STYLES:
+            settings.icons = cls.icons
         return settings
 
     def save(self) -> None:
@@ -58,25 +63,29 @@ class SettingsScreen(ModalScreen[None]):
     BINDINGS = [Binding("escape", "close", "Close")]
 
     def compose(self) -> ComposeResult:
-        current = self.app.settings.layout
+        settings = self.app.settings
         with Vertical(classes="dialog"):
             yield Label("Settings", classes="title")
             yield Label("Layout", classes="section")
             with RadioSet(id="layout"):
                 for key, label in LAYOUTS.items():
-                    yield RadioButton(label, value=key == current, name=key)
+                    yield RadioButton(label, value=key == settings.layout, name=key)
+            yield Label("Icons", classes="section")
+            with RadioSet(id="icons"):
+                for key, label in ICON_STYLES.items():
+                    yield RadioButton(label, value=key == settings.icons, name=key)
             with Horizontal(classes="buttons"):
                 yield Button("Done", variant="primary", id="done")
 
     def on_mount(self) -> None:
-        layout = self.query_one("#layout", RadioSet)
-        layout.focus()
         # RadioSet's keyboard cursor starts on the first button; start it on the current choice.
-        if layout.pressed_index >= 0:
-            layout._selected = layout.pressed_index
+        for radio_set in self.query(RadioSet):
+            if radio_set.pressed_index >= 0:
+                radio_set._selected = radio_set.pressed_index
+        self.query_one("#layout", RadioSet).focus()
 
     def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
-        self.app.update_settings(layout=event.pressed.name)
+        self.app.update_settings(**{event.radio_set.id: event.pressed.name})
 
     def on_button_pressed(self) -> None:
         self.dismiss(None)

@@ -16,6 +16,7 @@ from textual.screen import Screen
 from textual.widgets import Button, Checkbox, Footer, Input, Label, TextArea
 
 from tmail_tui.attachments import AttachInput, FilePickerScreen, last_segment
+from tmail_tui.icons import icon, labelled
 from tmail_tui.backend import ConfigError, MailError, NeedPassword, Outgoing, split_list
 from tmail_tui.modals import DiscardScreen
 
@@ -77,7 +78,7 @@ class ComposeScreen(Screen[bool]):
             with Horizontal(id="compose-bar"):
                 yield Checkbox("Markdown", req.markdown, id="markdown")
                 yield Checkbox("Signature", req.signature, id="signature", disabled=not backend.signature())
-                yield Button("Attach… ^O", id="pick")
+                yield Button(labelled(icon(self.app.settings.icons, "attachment"), "Attach… ^O"), id="pick")
                 yield Label("", id="compose-status")
                 yield Button("Send", variant="primary", id="send")
                 yield Button("Save draft", id="draft")

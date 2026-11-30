@@ -77,6 +77,8 @@ Press `,` to open Settings. Changes apply immediately and are saved to
 
 - **Layout:** *Stacked* (message below the list) or *Side by side* (message next to the list,
   with a compact two-line list).
+- **Icons:** *Unicode* (emoji, the default — works in any terminal), *Nerd Font* (sharper
+  glyphs; needs a [Nerd Font](https://www.nerdfonts.com) set as your terminal font), or *Off*.
 
 ## Development
 

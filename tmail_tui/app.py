@@ -31,6 +31,7 @@ from tmail_tui.backend import (
     reply_subject,
 )
 from tmail_tui.compose import ComposeRequest, ComposeScreen
+from tmail_tui.icons import folder_icon, icon, labelled
 from tmail_tui.modals import ConfirmScreen, PasswordScreen
 from tmail_tui.settings import Settings, SettingsScreen
 
@@ -118,13 +119,34 @@ class MailScreen(Screen):
         self.apply_layout(self.app.settings.layout)
         self.query_one("#search").display = False
         self.query_one("#sidebar").border_title = "Mail"
-        table.border_title = display_folder(self.folder)
-        self.query_one("#reader").border_title = "Message"
+        self._set_list_title()
+        self.query_one("#reader").border_title = labelled(self.icon("message"), "Message")
         self.render_sidebar([self.folder])
         self.boot()
 
     def on_resize(self) -> None:
         self.call_after_refresh(self._fit_columns)
+
+    def icon(self, name: str) -> str:
+        return icon(self.app.settings.icons, name)
+
+    def folder_title(self, folder: str) -> str:
+        if folder == DRAFTS:
+            return labelled(self.icon("drafts"), "Drafts")
+        name = display_folder(folder)
+        return labelled(folder_icon(self.app.settings.icons, name), name)
+
+    def apply_icons(self) -> None:
+        """Re-render everything that shows icons after the icon style changes."""
+        self.render_sidebar(self.folders)
+        self._set_list_title()
+        self.query_one("#reader").border_title = labelled(self.icon("message"), "Message")
+        if self.current is not None:
+            self._render_message(self.current)
+
+    def _set_list_title(self) -> None:
+        suffix = f" — “{self.query_text}”" if self.query_text else ""
+        self.query_one("#messages").border_title = self.folder_title(self.folder) + suffix
 
     @property
     def side_by_side(self) -> bool:
@@ -220,14 +242,14 @@ class MailScreen(Screen):
             sidebar.add_option(Option(Text("ACCOUNTS", style="bold dim"), disabled=True))
             for acct in accounts:
                 marker = "● " if acct.name == self.backend.account.name else "  "
-                sidebar.add_option(Option(f"{marker}{acct.name}", id=f"acct:{acct.name}"))
+                sidebar.add_option(Option(f"{marker}{labelled(self.icon('account'), acct.name)}", id=f"acct:{acct.name}"))
             sidebar.add_option(Option(Text(" ", style="dim"), disabled=True))
         sidebar.add_option(Option(Text("FOLDERS", style="bold dim"), disabled=True))
         for name in folders:
-            sidebar.add_option(Option(f"  {display_folder(name)}", id=f"folder:{name}"))
+            sidebar.add_option(Option(f"  {self.folder_title(name)}", id=f"folder:{name}"))
         sidebar.add_option(Option(Text(" ", style="dim"), disabled=True))
         sidebar.add_option(Option(Text("LOCAL", style="bold dim"), disabled=True))
-        sidebar.add_option(Option("  Drafts", id=DRAFTS))
+        sidebar.add_option(Option(f"  {self.folder_title(DRAFTS)}", id=DRAFTS))
         target = DRAFTS if self.folder == DRAFTS else f"folder:{self.folder}"
         try:
             sidebar.highlighted = sidebar.get_option_index(target)
@@ -252,7 +274,7 @@ class MailScreen(Screen):
     @work(exclusive=True, group="list")
     async def load_messages(self) -> None:
         table = self.query_one("#messages", DataTable)
-        table.border_title = display_folder(self.folder) + (f" — “{self.query_text}”" if self.query_text else "")
+        self._set_list_title()
         table.loading = True
         self.set_status(f"Loading {display_folder(self.folder)}…")
         try:
@@ -314,7 +336,8 @@ class MailScreen(Screen):
         header.append(m.subject + "\n", style="bold")
         rows = [("From", m.sender), ("To", m.to), ("Cc", m.cc), ("Date", m.date)]
         if m.attachments:
-            rows.append(("Attach", ", ".join(m.attachments) + "   (s to save)"))
+            names = ", ".join(labelled(self.icon("attachment"), a) for a in m.attachments)
+            rows.append(("Attach", names + "   (s to save)"))
         for label, value in rows:
             if value:
                 header.append(f"{label:<7}", style="bold cyan")
@@ -580,10 +603,12 @@ class TMailTUI(App):
             self.settings.save()
         except OSError as exc:
             self.notify(f"Could not save settings: {exc}", severity="error")
-        if "layout" in changes:
-            for screen in self.screen_stack:
-                if isinstance(screen, MailScreen):
+        for screen in self.screen_stack:
+            if isinstance(screen, MailScreen):
+                if "layout" in changes:
                     screen.apply_layout(self.settings.layout)
+                if "icons" in changes:
+                    screen.apply_icons()
 
     async def ask_password(self, need: NeedPassword) -> bool:
         """Ask for the account password or vault passphrase; False if the user cancels.
