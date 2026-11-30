@@ -126,7 +126,7 @@ class ComposeScreen(Screen[bool]):
                     recipients = await asyncio.to_thread(self.app.backend.send, out)
                     break
                 except NeedPassword as need:
-                    if not await self.app.ask_password(str(need)):
+                    if not await self.app.ask_password(need):
                         self._set_status("")
                         return
         except (MailError, ConfigError, ValueError) as exc:

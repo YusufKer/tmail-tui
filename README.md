@@ -35,8 +35,20 @@ tmail-tui               # default t-mail account
 tmail-tui -A work       # a specific account
 ```
 
-If no password is stored, you'll be prompted for one
-and it's kept in memory for the session only.
+### Passwords
+
+tmail-tui uses t-mail (≥ 0.3.0) to find your password, in the same order as the `tmail` command:
+environment variable → OS keyring (macOS Keychain / Windows DPAPI / Linux Secret Service) →
+encrypted vault → `password_cmd`.
+
+- **Keyring:** works with no prompt once `tmail account set-password` has stored it.
+- **Encrypted vault:** you're asked for the vault passphrase in the app (or set `TMAIL_VAULT_PASS`).
+  The passphrase is used once to decrypt your password and then discarded.
+- **Nothing stored:** you're asked for the password. It's kept in memory for the session only.
+
+tmail-tui never writes passwords to disk. Attachments staged for forwarding go to a private
+(`0700`) temp folder that's deleted when the composer closes. To move an older plaintext
+`.env` password into the keyring, run `tmail account secure`.
 
 ## Keys
 

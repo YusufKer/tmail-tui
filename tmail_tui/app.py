@@ -118,7 +118,7 @@ class MailScreen(Screen):
             try:
                 return await asyncio.to_thread(fn, *args, **kwargs)
             except NeedPassword as need:
-                if not await self.app.ask_password(str(need)):
+                if not await self.app.ask_password(need):
                     raise FetchError("A password is required to continue.") from None
             except FetchError as exc:
                 if "login failed" in str(exc):
@@ -364,7 +364,7 @@ class MailScreen(Screen):
         if m is None:
             self.notify("Open a message first.", severity="warning")
             return
-        attachments = await asyncio.to_thread(self.backend.stage_attachments, m)
+        staged = await asyncio.to_thread(self.backend.stage_attachments, m)
         intro = (
             "\n\n---------- Forwarded message ----------\n"
             f"From: {m.sender}\nDate: {m.date}\nSubject: {m.subject}\nTo: {m.to}\n"
@@ -376,8 +376,9 @@ class MailScreen(Screen):
                 title="Forward",
                 subject=forward_subject(m.subject),
                 body=intro + m.body_text,
-                attachments=attachments,
-            )
+                attachments=[str(p) for p in sorted(staged.iterdir())] if staged else [],
+            ),
+            staged=staged,
         )
 
     def _edit_draft(self, draft_id: str) -> None:
@@ -400,8 +401,10 @@ class MailScreen(Screen):
             )
         )
 
-    def _open_composer(self, request: ComposeRequest) -> None:
+    def _open_composer(self, request: ComposeRequest, staged: Optional[Path] = None) -> None:
         def after(_sent: Optional[bool]) -> None:
+            # Forwarded attachments only live on disk while the composer is open.
+            self.backend.discard_staged(staged)
             if self.folder == DRAFTS:
                 self.load_messages()
 
@@ -434,19 +437,29 @@ class TMailTUI(App):
     def on_mount(self) -> None:
         self.push_screen(MailScreen())
 
-    async def ask_password(self, address: str) -> bool:
-        """Prompt once for a password (concurrent callers share the prompt). Must run in a worker."""
+    async def ask_password(self, need: NeedPassword) -> bool:
+        """Ask for the account password or vault passphrase; False if the user cancels.
+
+        Concurrent callers share one prompt. Must run in a worker.
+        """
         async with self._password_lock:
             try:
                 await asyncio.to_thread(self.backend.password)
                 return True  # another caller already supplied it
-            except NeedPassword:
-                pass
-            secret = await self.push_screen_wait(PasswordScreen(address))
-            if not secret:
-                return False
-            self.backend.set_password(secret)
-            return True
+            except NeedPassword as current:
+                need = current
+            while True:
+                secret = await self.push_screen_wait(PasswordScreen(need.address, need.kind, need.detail))
+                if not secret:
+                    return False
+                if need.kind == "password":
+                    self.backend.set_password(secret)
+                    return True
+                try:
+                    await asyncio.to_thread(self.backend.unlock_vault, secret)
+                    return True
+                except NeedPassword as retry:
+                    need = retry  # wrong passphrase: the next prompt says so
 
 
 def main() -> None:

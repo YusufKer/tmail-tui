@@ -107,6 +107,9 @@ PasswordScreen, DiscardScreen {
     border: thick $accent;
     background: $surface;
 }
+.dialog .error {
+    color: $error;
+}
 .dialog .hint {
     color: $text-muted;
     margin-bottom: 1;

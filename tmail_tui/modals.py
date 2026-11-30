@@ -14,14 +14,23 @@ from textual.widgets import Button, Input, Label
 class PasswordScreen(ModalScreen[Optional[str]]):
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self, address: str) -> None:
+    def __init__(self, address: str, kind: str = "password", detail: str = "") -> None:
         super().__init__()
         self.address = address
+        self.kind = kind
+        self.detail = detail
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
-            yield Label(f"Password / App Password for [b]{self.address}[/b]")
-            yield Label("Not stored — kept in memory for this session only.", classes="hint")
+            if self.kind == "vault":
+                yield Label(f"t-mail vault passphrase to unlock [b]{self.address}[/b]")
+                hint = "Used once to decrypt your password, then discarded."
+            else:
+                yield Label(f"Password / App Password for [b]{self.address}[/b]")
+                hint = "Not stored — kept in memory for this session only."
+            if self.detail:
+                yield Label(self.detail, classes="error")
+            yield Label(hint, classes="hint")
             yield Input(password=True, id="password")
             with Horizontal(classes="buttons"):
                 yield Button("Unlock", variant="primary", id="ok")

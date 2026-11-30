@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import email
 import re
+import shutil
 import tempfile
 from dataclasses import dataclass, field
 from email import policy
@@ -22,6 +23,7 @@ from tmail.drafts import Draft, DraftStore
 from tmail.fetcher import EmailSummary, FetchedEmail, FetchError, fetch_emails, list_folders, read_email
 from tmail.history import HistoryStore
 from tmail.mailer import MailError, build_message, send_email
+from tmail.secrets_store import SecretStoreError
 
 # Folders that exist only as containers and cannot be selected.
 _NOSELECT_FOLDERS = {"[Gmail]", "[Google Mail]"}
@@ -30,7 +32,17 @@ _FWD_PREFIX = re.compile(r"^\s*(fwd?|wg)\s*:", re.IGNORECASE)
 
 
 class NeedPassword(Exception):
-    """Raised when no stored credential exists and the user must be asked."""
+    """Raised when the user must type something before we can authenticate.
+
+    ``kind`` is "password" (no stored credential: ask for the account password) or
+    "vault" (credential is in t-mail's encrypted vault: ask for the vault passphrase).
+    """
+
+    def __init__(self, address: str, kind: str = "password", detail: str = "") -> None:
+        super().__init__(address)
+        self.address = address
+        self.kind = kind
+        self.detail = detail
 
 
 @dataclass
@@ -105,16 +117,40 @@ class MailBackend:
     def switch_account(self, name: str) -> None:
         self.account = self.store.get_account(name)
 
-    def password(self) -> str:
+    def password(self, vault_passphrase: Optional[str] = None) -> str:
+        """Resolve the account password via t-mail (env, OS keyring, vault, password_cmd, .env).
+
+        Never prompts on the terminal; raises NeedPassword so the UI can ask instead.
+        """
         name = self.account.name
         if name not in self._passwords:
             try:
-                self._passwords[name] = resolve_password(self.account, allow_prompt=False)
+                self._passwords[name] = resolve_password(
+                    self.account, allow_prompt=False, vault_passphrase=vault_passphrase
+                )
             except ConfigError as exc:
-                if "No password available" in str(exc):
-                    raise NeedPassword(self.account.email) from exc
-                raise
+                raise self._classify(exc) from exc
         return self._passwords[name]
+
+    def _classify(self, exc: ConfigError) -> Exception:
+        msg = str(exc)
+        if isinstance(exc.__cause__, SecretStoreError) and "passphrase" in msg.lower():
+            # "Vault passphrase required" or "Invalid vault passphrase or tampered vault entry".
+            detail = "" if "required" in msg else "Wrong passphrase — try again."
+            return NeedPassword(self.account.email, kind="vault", detail=detail)
+        if "No password available" in msg or "No password found in" in msg:
+            store = "OS keyring" if "keyring" in msg else "encrypted vault" if "vault" in msg else ""
+            detail = (
+                f"Nothing saved in the {store}. Run `tmail account set-password {self.account.name}` to store it."
+                if store
+                else ""
+            )
+            return NeedPassword(self.account.email, kind="password", detail=detail)
+        return exc
+
+    def unlock_vault(self, passphrase: str) -> None:
+        """Decrypt this account's password from t-mail's vault. The passphrase itself is not kept."""
+        self.password(vault_passphrase=passphrase)
 
     def set_password(self, secret: str) -> None:
         self._passwords[self.account.name] = secret
@@ -179,12 +215,21 @@ class MailBackend:
             _safe_logout(client)
         return ThreadHeaders()
 
-    def stage_attachments(self, message: FetchedEmail) -> List[str]:
-        """Write a message's attachments to a temp dir so they can be forwarded."""
+    def stage_attachments(self, message: FetchedEmail) -> Optional[Path]:
+        """Write a message's attachments to a private (0700) temp dir so they can be forwarded.
+
+        The caller must pass the returned directory to ``discard_staged`` once the composer closes.
+        """
         if not message.attachments:
-            return []
+            return None
         target = Path(tempfile.mkdtemp(prefix="tmail-tui-fwd-"))
-        return [str(p) for p in message.save_attachments(target)]
+        message.save_attachments(target)
+        return target
+
+    @staticmethod
+    def discard_staged(directory: Optional[Path]) -> None:
+        if directory is not None:
+            shutil.rmtree(directory, ignore_errors=True)
 
     def save_attachments(self, message: FetchedEmail, dest: Path) -> List[Path]:
         return message.save_attachments(dest)
