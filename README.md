@@ -63,9 +63,21 @@ tmail-tui never writes passwords to disk. Attachments staged for forwarding go t
 | `/` | search folder (`Esc` clears) | | |
 | `g` / `m` | refresh / load 50 more | | |
 | `s` | save attachments to `~/Downloads` | | |
+| `v` | switch formatted / plain-text view | | |
+| `o` | open message in browser (remote content blocked) | | |
 | `d` | delete the highlighted account (sidebar) | | |
 | `,` | settings | | |
 | `q` | quit | | |
+
+### Reading messages
+
+- HTML emails are converted to Markdown: layout tables, hidden preheaders, scripts, styles and
+  tracking images are dropped; real data tables are kept.
+- In plain text, quoted lines and signatures are dimmed and links are clickable.
+- Only `http`, `https` and `mailto` links open (`mailto` starts a new message).
+- Terminal escape sequences and bidi-override characters are stripped from everything shown.
+- `o` opens a private copy in your browser with a Content-Security-Policy that blocks remote
+  images, scripts and fonts — so tracking pixels don't fire. The copy is deleted shortly after.
 
 Recipient fields accept t-mail contact aliases, comma-separated. Opening a message marks it read.
 Replies set `In-Reply-To`/`References` so they thread properly.
@@ -77,6 +89,8 @@ Press `,` to open Settings. Changes apply immediately and are saved to
 
 - **Layout:** *Stacked* (message below the list) or *Side by side* (message next to the list,
   with a compact two-line list).
+- **Message view:** *Formatted* (HTML emails shown with headings, lists, links and tables) or
+  *Plain text*. `v` switches the current message either way.
 - **Icons:** *Unicode* (emoji, the default — works in any terminal), *Nerd Font* (sharper
   glyphs; needs a [Nerd Font](https://www.nerdfonts.com) set as your terminal font), or *Off*.
 

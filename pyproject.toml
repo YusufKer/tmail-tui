@@ -13,6 +13,7 @@ authors = [{name = "YusufKer"}]
 keywords = ["email", "tui", "terminal", "textual", "imap", "smtp"]
 dependencies = [
     "textual>=1.0",
+    "markdownify>=0.12",
     "t-mail @ git+https://github.com/DustinS2S/t-mail.git@v0.3.0",
 ]
 

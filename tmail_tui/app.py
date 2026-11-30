@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
+import shutil
 from datetime import date
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,7 +17,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
-from textual.widgets import DataTable, Footer, Header, Input, OptionList, Static
+from textual.widgets import DataTable, Footer, Header, Input, Markdown, OptionList, Static
 from textual.widgets.option_list import Option
 
 from tmail_tui.backend import (
@@ -32,6 +34,7 @@ from tmail_tui.backend import (
 )
 from tmail_tui.compose import ComposeRequest, ComposeScreen
 from tmail_tui.icons import folder_icon, icon, labelled
+from tmail_tui.render import html_to_markdown, is_safe_link, plain_to_text, sanitize, write_browser_copy
 from tmail_tui.modals import ConfirmScreen, PasswordScreen
 from tmail_tui.settings import Settings, SettingsScreen
 
@@ -79,6 +82,8 @@ class MailScreen(Screen):
         Binding("m", "more", "Load more"),
         Binding("s", "save_attachments", "Save attachments", show=False),
         Binding("d", "delete_account", "Delete account"),
+        Binding("v", "toggle_view", "Formatted/plain", show=False),
+        Binding("o", "open_in_browser", "Open in browser", show=False),
         Binding("tab", "cycle_focus", "Next pane", show=False),
         Binding("comma", "app.settings", "Settings"),
         Binding("q", "app.quit", "Quit"),
@@ -91,6 +96,9 @@ class MailScreen(Screen):
         self.count = PAGE_SIZE
         self.summaries: dict[str, EmailSummary] = {}
         self.rows: List[Row] = []
+        self.links: List[str] = []  # clickable URLs in the plain-text view, by index
+        self.view_mode = self.app.settings.reader  # "formatted" or "plain"
+        self._markdown_cache: dict[str, str] = {}
         self.current: Optional[FetchedEmail] = None
         self.current_folder = ""
         self.folders: List[str] = ["INBOX"]
@@ -111,6 +119,7 @@ class MailScreen(Screen):
                 with VerticalScroll(id="reader"):
                     yield Static(id="reader-header")
                     yield Static(Text("Select a message and press Enter to read it.", style="dim"), id="reader-body")
+                    yield Markdown(id="reader-md", open_links=False)
         yield Static(id="status")
         yield Footer()
 
@@ -118,6 +127,7 @@ class MailScreen(Screen):
         table = self.query_one("#messages", DataTable)
         self.apply_layout(self.app.settings.layout)
         self.query_one("#search").display = False
+        self.query_one("#reader-md").display = False
         self.query_one("#sidebar").border_title = "Mail"
         self._set_list_title()
         self.query_one("#reader").border_title = labelled(self.icon("message"), "Message")
@@ -290,7 +300,10 @@ class MailScreen(Screen):
             table.loading = False
 
         self.summaries = {s.uid: s for s in summaries}
-        self.rows = [Row(s.uid, _short_sender(s.sender), s.subject, s.date, unread=not s.seen) for s in summaries]
+        self.rows = [
+            Row(s.uid, sanitize(_short_sender(s.sender)), sanitize(s.subject), s.date, unread=not s.seen)
+            for s in summaries
+        ]
         self._render_rows()
         unread = sum(1 for s in summaries if not s.seen)
         more = "  │  m: load more" if len(summaries) >= self.count else ""
@@ -300,7 +313,12 @@ class MailScreen(Screen):
         drafts = await asyncio.to_thread(self.backend.list_drafts)
         self.summaries = {}
         self.rows = [
-            Row(d.id, "To: " + ", ".join(d.to), d.subject or "(no subject)", d.created_at.replace("T", " ")[:16])
+            Row(
+                d.id,
+                sanitize("To: " + ", ".join(d.to)),
+                sanitize(d.subject or "(no subject)"),
+                d.created_at.replace("T", " ")[:16],
+            )
             for d in drafts
         ]
         self._render_rows()
@@ -318,6 +336,9 @@ class MailScreen(Screen):
             return
         finally:
             reader.loading = False
+        if message.body_html.strip() and message.uid not in self._markdown_cache:
+            # BeautifulSoup on a big newsletter can take a moment; keep the UI responsive.
+            self._markdown_cache[message.uid] = await asyncio.to_thread(html_to_markdown, message.body_html)
         self.current, self.current_folder = message, folder
         self._render_message(message)
         reader.scroll_home(animate=False)
@@ -333,18 +354,81 @@ class MailScreen(Screen):
 
     def _render_message(self, m: FetchedEmail) -> None:
         header = Text()
-        header.append(m.subject + "\n", style="bold")
+        header.append(sanitize(m.subject) + "\n", style="bold")
         rows = [("From", m.sender), ("To", m.to), ("Cc", m.cc), ("Date", m.date)]
         if m.attachments:
-            names = ", ".join(labelled(self.icon("attachment"), a) for a in m.attachments)
+            names = ", ".join(labelled(self.icon("attachment"), sanitize(a)) for a in m.attachments)
             rows.append(("Attach", names + "   (s to save)"))
         for label, value in rows:
             if value:
                 header.append(f"{label:<7}", style="bold cyan")
-                header.append(value + "\n")
+                header.append(sanitize(value) + "\n")
         header.rstrip()
         self.query_one("#reader-header", Static).update(header)
-        self.query_one("#reader-body", Static).update(Text(m.body_text or "(no text content)"))
+
+        body = self.query_one("#reader-body", Static)
+        md = self.query_one("#reader-md", Markdown)
+        markdown = self._markdown_cache.get(m.uid, "")
+        formatted = self.view_mode == "formatted" and bool(markdown)
+        md.display, body.display = formatted, not formatted
+        if formatted:
+            md.update(markdown)
+            self.links = []
+        else:
+            text, self.links = plain_to_text(m.body_text or "(no text content)", "screen.open_link")
+            body.update(text)
+
+        reader = self.query_one("#reader", VerticalScroll)
+        reader.border_title = labelled(self.icon("message"), "Message")
+        if markdown:
+            view = "formatted" if formatted else "plain text"
+            other = "plain text" if formatted else "formatted"
+            reader.border_subtitle = f"{view} · v: {other} · o: browser"
+        else:
+            reader.border_subtitle = "plain text · o: browser"
+
+    # ── links & views ─────────────────────────────────────────────────────
+    def action_open_link(self, index: int) -> None:
+        if 0 <= index < len(self.links):
+            self._follow_link(self.links[index])
+
+    @on(Markdown.LinkClicked, "#reader-md")
+    def markdown_link(self, event: Markdown.LinkClicked) -> None:
+        self._follow_link(event.href)
+
+    def _follow_link(self, href: str) -> None:
+        href = href.strip()
+        if not is_safe_link(href):
+            self.notify(f"Not opening non-web link: {href[:80]}", severity="warning")
+            return
+        if href.lower().startswith("mailto:"):
+            address = href[7:].split("?", 1)[0]
+            self._open_composer(ComposeRequest(to=[address] if address else []))
+            return
+        self.app.open_url(href)
+        self.notify(href[:100], title="Opened in browser")
+
+    def action_toggle_view(self) -> None:
+        if self.current is None:
+            return
+        if not self._markdown_cache.get(self.current.uid):
+            self.notify("This message only has a plain-text version.")
+            return
+        self.view_mode = "plain" if self.view_mode == "formatted" else "formatted"
+        self._render_message(self.current)
+
+    @work(group="browser")
+    async def action_open_in_browser(self) -> None:
+        m = self.current
+        if m is None:
+            self.notify("Open a message first.", severity="warning")
+            return
+        path = await asyncio.to_thread(write_browser_copy, sanitize(m.subject), m.body_html, m.body_text)
+        # The browser needs a moment to read the file; remove it later, and on exit at the latest.
+        atexit.register(shutil.rmtree, path.parent, True)
+        self.set_timer(120, lambda: shutil.rmtree(path.parent, ignore_errors=True))
+        self.app.open_url(path.as_uri())
+        self.notify("Remote images and content are blocked.", title="Opened in browser")
 
     # ── events ────────────────────────────────────────────────────────────
     def _highlighted_account(self) -> Optional[str]:
@@ -609,6 +693,10 @@ class TMailTUI(App):
                     screen.apply_layout(self.settings.layout)
                 if "icons" in changes:
                     screen.apply_icons()
+                if "reader" in changes:
+                    screen.view_mode = self.settings.reader
+                    if screen.current is not None:
+                        screen._render_message(screen.current)
 
     async def ask_password(self, need: NeedPassword) -> bool:
         """Ask for the account password or vault passphrase; False if the user cancels.

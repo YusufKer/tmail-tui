@@ -15,6 +15,11 @@ from textual.widgets import Button, Label, RadioButton, RadioSet
 
 from tmail_tui.icons import ICON_STYLES
 
+READER_VIEWS = {
+    "formatted": "Formatted — HTML emails shown with headings, links and lists",
+    "plain": "Plain text — the email's plain-text version",
+}
+
 LAYOUTS = {
     "stacked": "Stacked — message below the list",
     "side-by-side": "Side by side — message next to the list",
@@ -34,6 +39,7 @@ def settings_path() -> Path:
 class Settings:
     layout: str = "stacked"
     icons: str = "unicode"
+    reader: str = "formatted"
 
     @classmethod
     def load(cls) -> "Settings":
@@ -47,6 +53,8 @@ class Settings:
             settings.layout = cls.layout
         if settings.icons not in ICON_STYLES:
             settings.icons = cls.icons
+        if settings.reader not in READER_VIEWS:
+            settings.reader = cls.reader
         return settings
 
     def save(self) -> None:
@@ -70,6 +78,10 @@ class SettingsScreen(ModalScreen[None]):
             with RadioSet(id="layout"):
                 for key, label in LAYOUTS.items():
                     yield RadioButton(label, value=key == settings.layout, name=key)
+            yield Label("Message view (v switches per message)", classes="section")
+            with RadioSet(id="reader"):
+                for key, label in READER_VIEWS.items():
+                    yield RadioButton(label, value=key == settings.reader, name=key)
             yield Label("Icons", classes="section")
             with RadioSet(id="icons"):
                 for key, label in ICON_STYLES.items():
