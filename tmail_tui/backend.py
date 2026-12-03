@@ -205,6 +205,64 @@ class MailBackend:
             self.account, uid, folder=folder, mark_read=True, password=self.password(), allow_prompt=False
         )
 
+    def prefetch(self, folder: str, uids: List[str]) -> Dict[str, FetchedEmail]:
+        """Fetch and parse several full messages over one IMAP connection, without marking them read."""
+        # Same parsing as t-mail's read_email, but batched into a single UID FETCH.
+        from tmail.fetcher import (
+            _clean_header,
+            _extract_body_and_attachments,
+            _format_date,
+            _open_imap,
+            _parse_uid_flags_size,
+            _quote_mailbox,
+            _safe_logout,
+        )
+
+        if not uids:
+            return {}
+        client = _open_imap(self.account, password=self.password(), allow_prompt=False)
+        try:
+            client.select(_quote_mailbox(folder), readonly=True)
+            status, data = client.uid("fetch", ",".join(uids), "(UID FLAGS BODY.PEEK[])")
+            if status != "OK":
+                return {}
+            found: Dict[str, FetchedEmail] = {}
+            for item in data or []:
+                if not (isinstance(item, tuple) and len(item) >= 2):
+                    continue
+                uid, seen, _ = _parse_uid_flags_size(item[0])
+                if not uid:
+                    continue
+                msg = email.message_from_bytes(item[1], policy=policy.default)
+                body_text, body_html, att_names, att_payloads = _extract_body_and_attachments(msg)
+                found[uid] = FetchedEmail(
+                    uid=uid,
+                    sender=_clean_header(msg.get("From", "")),
+                    to=_clean_header(msg.get("To", "")),
+                    cc=_clean_header(msg.get("Cc", "")),
+                    subject=_clean_header(msg.get("Subject", "")) or "(no subject)",
+                    date=_format_date(_clean_header(msg.get("Date", ""))),
+                    seen=seen,
+                    body_text=body_text,
+                    body_html=body_html,
+                    attachments=att_names,
+                    _attachment_payloads=att_payloads,
+                )
+            return found
+        finally:
+            _safe_logout(client)
+
+    def mark_seen(self, folder: str, uid: str) -> None:
+        """Set the \\Seen flag on a message that was prefetched with BODY.PEEK."""
+        from tmail.fetcher import _open_imap, _quote_mailbox, _safe_logout
+
+        client = _open_imap(self.account, password=self.password(), allow_prompt=False)
+        try:
+            client.select(_quote_mailbox(folder))
+            client.uid("store", uid, "+FLAGS", "(\\Seen)")
+        finally:
+            _safe_logout(client)
+
     def thread_headers(self, folder: str, uid: str) -> ThreadHeaders:
         """Fetch Message-ID/References/Reply-To, which t-mail's reader doesn't expose."""
         # Uses t-mail internals; threading is best-effort, so any failure is non-fatal.

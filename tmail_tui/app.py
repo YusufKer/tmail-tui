@@ -39,6 +39,8 @@ from tmail_tui.modals import ConfirmScreen, PasswordScreen
 from tmail_tui.settings import Settings, SettingsScreen
 
 PAGE_SIZE = 50
+PREFETCH_BATCH = 10  # messages per IMAP round trip when prefetching bodies
+PREFETCH_MAX_SIZE = 2_000_000  # leave big messages (usually attachments) to load on open
 DRAFTS = "drafts"
 
 
@@ -98,7 +100,9 @@ class MailScreen(Screen):
         self.rows: List[Row] = []
         self.links: List[str] = []  # clickable URLs in the plain-text view, by index
         self.view_mode = self.app.settings.reader  # "formatted" or "plain"
-        self._markdown_cache: dict[str, str] = {}
+        # Keyed by (account, folder, uid): UIDs are only unique within one mailbox.
+        self._markdown_cache: dict[tuple, str] = {}
+        self._bodies: dict[tuple, FetchedEmail] = {}
         self.current: Optional[FetchedEmail] = None
         self.current_folder = ""
         self.folders: List[str] = ["INBOX"]
@@ -308,6 +312,30 @@ class MailScreen(Screen):
         unread = sum(1 for s in summaries if not s.seen)
         more = "  │  m: load more" if len(summaries) >= self.count else ""
         self.set_status(f"{display_folder(self.folder)}: {len(summaries)} shown, {unread} unread{more}")
+        self.prefetch_bodies(self.folder, [s for s in summaries if s.size <= PREFETCH_MAX_SIZE])
+
+    def _key(self, folder: str, uid: str) -> tuple:
+        return (self.backend.account.name, folder, uid)
+
+    @work(exclusive=True, group="prefetch")
+    async def prefetch_bodies(self, folder: str, summaries: List[EmailSummary]) -> None:
+        """Load message bodies in the background, top of the list first, so opening one is instant."""
+        account = self.backend.account.name
+        uids = [s.uid for s in summaries if (account, folder, s.uid) not in self._bodies]
+        for start in range(0, len(uids), PREFETCH_BATCH):
+            if self.backend.account.name != account:
+                return
+            try:
+                fetched = await asyncio.to_thread(self.backend.prefetch, folder, uids[start : start + PREFETCH_BATCH])
+            except Exception:
+                return  # best-effort: messages still load on open
+            for uid, message in fetched.items():
+                key = (account, folder, uid)
+                if key in self._bodies:
+                    continue  # opened meanwhile; keep that copy
+                if message.body_html.strip() and key not in self._markdown_cache:
+                    self._markdown_cache[key] = await asyncio.to_thread(html_to_markdown, message.body_html)
+                self._bodies[key] = message
 
     async def _load_drafts(self, table: DataTable) -> None:
         drafts = await asyncio.to_thread(self.backend.list_drafts)
@@ -329,16 +357,24 @@ class MailScreen(Screen):
         reader = self.query_one("#reader", VerticalScroll)
         reader.loading = True
         folder = self.folder
+        key = self._key(folder, uid)
+        message: Optional[FetchedEmail] = self._bodies.get(key)
         try:
-            message: FetchedEmail = await self.call(self.backend.read, folder, uid)
+            if message is None:
+                message = await self.call(self.backend.read, folder, uid)
+                self._bodies[key] = message
+            elif uid in self.summaries and not self.summaries[uid].seen:
+                # Prefetched with BODY.PEEK, so set \Seen ourselves (in the background).
+                message.seen = True
+                self._mark_seen(folder, uid)
         except (FetchError, ConfigError) as exc:
             self.notify(str(exc), title="Could not open message", severity="error", timeout=10)
             return
         finally:
             reader.loading = False
-        if message.body_html.strip() and message.uid not in self._markdown_cache:
+        if message.body_html.strip() and key not in self._markdown_cache:
             # BeautifulSoup on a big newsletter can take a moment; keep the UI responsive.
-            self._markdown_cache[message.uid] = await asyncio.to_thread(html_to_markdown, message.body_html)
+            self._markdown_cache[key] = await asyncio.to_thread(html_to_markdown, message.body_html)
         self.current, self.current_folder = message, folder
         self._render_message(message)
         reader.scroll_home(animate=False)
@@ -351,6 +387,13 @@ class MailScreen(Screen):
             if row is not None and uid in self.summaries:
                 row.unread = False
                 self._refresh_row(row)
+
+    @work(group="mark-seen")
+    async def _mark_seen(self, folder: str, uid: str) -> None:
+        try:
+            await asyncio.to_thread(self.backend.mark_seen, folder, uid)
+        except Exception:
+            pass  # the server just keeps it unread; the local view is already updated
 
     def _render_message(self, m: FetchedEmail) -> None:
         header = Text()
@@ -368,7 +411,7 @@ class MailScreen(Screen):
 
         body = self.query_one("#reader-body", Static)
         md = self.query_one("#reader-md", Markdown)
-        markdown = self._markdown_cache.get(m.uid, "")
+        markdown = self._markdown_cache.get(self._key(self.current_folder, m.uid), "")
         formatted = self.view_mode == "formatted" and bool(markdown)
         md.display, body.display = formatted, not formatted
         if formatted:
@@ -411,7 +454,7 @@ class MailScreen(Screen):
     def action_toggle_view(self) -> None:
         if self.current is None:
             return
-        if not self._markdown_cache.get(self.current.uid):
+        if not self._markdown_cache.get(self._key(self.current_folder, self.current.uid)):
             self.notify("This message only has a plain-text version.")
             return
         self.view_mode = "plain" if self.view_mode == "formatted" else "formatted"
